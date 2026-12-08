@@ -1210,6 +1210,53 @@ def test_ple_table_finalize_weights_chunks_large_table(
         torch.testing.assert_close(table.local_rows(ids), expected, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize(
+    ("max_elements", "chunked"),
+    [(40, True), (1 << 30, False)],
+    ids=["chunked", "whole"],
+)
+def test_ple_table_loads_on_host_and_uploads_at_finalize(
+    monkeypatch: pytest.MonkeyPatch, max_elements: int, chunked: bool
+) -> None:
+    """Checkpoint shards land in a host table; finalize moves it to the serving device.
+
+    ``meta`` stands in for the TPU as the default device the model is built under.
+    """
+    _set_tp(monkeypatch, 0, 1)
+    method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(None, "ple", None)
+    with torch.device("meta"):
+        table = Qwen4ExpPLETable(
+            32, 8, embedding_method=method, padding_size=8, prefix="ple"
+        )
+    assert table.weight.device.type == "cpu"
+    assert table.serving_device.type == "meta"
+    shard = torch.randn(16, 8).to(table.weight.dtype)
+    table.weight_loader(table.weight, shard, checkpoint_start=16)
+    torch.testing.assert_close(table.weight[16:], shard, rtol=0, atol=0)
+
+    table.finalize_weights(max_elements=max_elements)
+    if chunked:
+        assert table.weight is None
+        assert table._weight_chunks is not None
+        assert {chunk.device.type for chunk in table._weight_chunks} == {"meta"}
+    else:
+        assert table.weight.device.type == "meta"
+
+
+def test_ple_table_dummy_load_uploads_in_post_load_hook(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loads that skip ``load_weights`` still serve the table from the device."""
+    _set_tp(monkeypatch, 0, 1)
+    method = Qwen4ExpPLEEmbeddingMethod.from_quant_config(None, "ple", None)
+    with torch.device("meta"):
+        table = Qwen4ExpPLETable(
+            32, 8, embedding_method=method, padding_size=8, prefix="ple"
+        )
+    table.process_weights_after_loading()
+    assert table.weight.device.type == "meta"
+
+
 # ---------------------------------------------------------------------------
 # Sequence parallelism helpers and decoder parity
 # ---------------------------------------------------------------------------

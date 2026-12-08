@@ -48,6 +48,7 @@ from vllm_torchtpu.models.qwen4_exp.adapter.ple_state import (
     read_ple_state,
     write_ple_state,
 )
+from vllm_torchtpu.models.qwen4_exp.adapter.upload import upload
 from vllm_torchtpu.models.qwen4_exp.ops.ple import (
     MAX_INT64,
     dilated_short_conv,
@@ -111,7 +112,9 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
     """N-gram table split by rows across TP ranks.
 
     Rows are dequantized right after the lookup (FP8 tables have one global
-    scale), so the cross-rank sum runs in the activation dtype.
+    scale), so the cross-rank sum runs in the activation dtype. Checkpoint
+    shards load into a host copy of the table, which ``finalize_weights``
+    uploads (see ``allocate_embedding_weight``).
     """
 
     def __init__(
@@ -132,27 +135,53 @@ class Qwen4ExpPLETable(PLEVocabParallelEmbedding):
         )
         self.embedding_method = embedding_method
         self.output_dtype = torch.get_default_dtype()
+        # Where the table serves from; it is staged on the host until then.
+        self.serving_device = torch.get_default_device()
         self._weight_chunks: nn.ParameterList | None = None
 
     def finalize_weights(self, max_elements: int = _MAX_GATHER_ELEMENTS) -> None:
-        """Splits tables over ``max_elements``: TPU gather offsets are 32-bit."""
+        """Uploads the host table, in chunks over ``max_elements``.
+
+        TPU gather offsets are 32-bit, so a larger table is looked up chunk by
+        chunk. The uploads finish before the host table is released.
+        """
         weight = self._parameters.get("weight")
-        if weight is None or weight.numel() <= max_elements:
+        if weight is None:
+            return
+        device = self.serving_device
+        if weight.numel() <= max_elements:
+            if weight.device.type != device.type:
+                # A new parameter of the same class and attributes: set_data
+                # rejects the dispatch-key change of a host-to-device move.
+                moved = torch.Tensor._make_subclass(  # noqa: SLF001
+                    type(weight), upload([weight.data], device)[0], require_grad=False
+                )
+                moved.__dict__.update(weight.__dict__)
+                self.register_parameter("weight", moved)
             return
         chunk_rows = max(1, max_elements // self.embedding_dim)
-        chunks = [
-            nn.Parameter(chunk.clone(), requires_grad=False)
-            for chunk in weight.split(chunk_rows, dim=0)
-        ]
-        self._weight_chunks = nn.ParameterList(chunks)
-        # Drop the monolithic 6.4 GB parameter so only the chunks stay in HBM.
+        chunks = upload(list(weight.data.split(chunk_rows, dim=0)), device)
+        self._weight_chunks = nn.ParameterList(
+            nn.Parameter(chunk, requires_grad=False) for chunk in chunks
+        )
+        # Drop the monolithic 6.4 GB host table; only the chunks stay, in HBM.
         self.register_parameter("weight", None)
+
+    def process_weights_after_loading(self) -> None:
+        """Uploads the table on loads that skip ``load_weights`` (dummy weights)."""
+        self.finalize_weights()
 
     def allocate_embedding_weight(
         self, num_embeddings: int, embedding_dim: int, dtype: torch.dtype
     ) -> torch.Tensor:
-        """Storage for this rank's rows, called by the embedding method."""
-        return torch.empty(num_embeddings, embedding_dim, dtype=dtype)
+        """Host storage for this rank's rows, called by the embedding method.
+
+        On TPU, copying a checkpoint shard into a slice of a device table is a
+        deferred write of the whole table, and on the 6.4 GB Qwen3.8 tables
+        some ranks ended up holding bytes of no checkpoint row. Host slice
+        copies are immediate.
+        """
+        return torch.empty(num_embeddings, embedding_dim, dtype=dtype, device="cpu")
 
     def local_rows(self, ids: torch.Tensor) -> torch.Tensor:
         """Rows owned by this rank; rows of other ranks come back as zeros."""
